@@ -1,1082 +1,747 @@
 """
-Clipify — Local YouTube-to-Vertical-Clip Engine
-Backend: FastAPI + Uvicorn
-Video:   yt-dlp (subprocess) + FFmpeg with NVENC h264_nvenc
+Clipify - Local YouTube-to-Vertical-Clip Engine (lightweight edition)
+
+Zero web-framework dependencies: runs on Python's built-in http.server.
+Only external requirements: yt-dlp (pip) and ffmpeg/ffprobe (on PATH).
+
+Finished clips are saved permanently on this PC (default: ~/Videos/Clipify)
+and can also be downloaded through the browser.
 """
 
 import json
 import logging
 import os
-import random
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import threading
+import queue
 import traceback
 import uuid
 import zipfile
 from datetime import datetime, timezone
-from enum import Enum
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+# Make console output safe for any video title
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
-# Logging
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s │ %(levelname)-7s │ %(message)s",
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("clipify")
 
-# Paths
+# ---------------------------------------------------------------- config
+HOST = os.environ.get("CLIPIFY_HOST", "127.0.0.1")
+PORT = int(os.environ.get("CLIPIFY_PORT", "8000"))
+
 BASE_DIR = Path(__file__).resolve().parent
-DOWNLOADS_DIR = BASE_DIR / "downloads"
 STATIC_DIR = BASE_DIR / "static"
-DOWNLOADS_DIR.mkdir(exist_ok=True)
-STATIC_DIR.mkdir(exist_ok=True)
+WORK_DIR = BASE_DIR / "work"            # temporary files, wiped on start
+HISTORY_FILE = BASE_DIR / "history.json"
+COOKIES_FILE = BASE_DIR / "cookies.txt"  # optional Netscape cookie file
+
+OUTPUT_DIR = Path(
+    os.environ.get("CLIPIFY_OUTPUT_DIR") or (Path.home() / "Videos" / "Clipify")
+).expanduser()
+
+MAX_HEIGHT = int(os.environ.get("CLIPIFY_MAX_HEIGHT", "1080"))
+MAX_HISTORY = 50
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+shutil.rmtree(WORK_DIR, ignore_errors=True)
+WORK_DIR.mkdir(exist_ok=True)
+
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+CHILD_ENV = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+
+# ---------------------------------------------------------------- tools
 
 
-# Startup cleanup
-_JOB_MAX_AGE_HOURS = 48
-
-def _cleanup_old_job_dirs() -> None:
-    """
-    Delete job directories older than _JOB_MAX_AGE_HOURS at startup.
-    This prevents the downloads/ folder from filling up unboundedly.
-    """
-    import time
-    now = time.time()
-    cutoff = now - _JOB_MAX_AGE_HOURS * 3600
-    removed = 0
-    for entry in DOWNLOADS_DIR.iterdir():
-        if entry.is_dir():
-            try:
-                mtime = entry.stat().st_mtime
-                if mtime < cutoff:
-                    shutil.rmtree(entry, ignore_errors=True)
-                    removed += 1
-            except Exception:
-                pass
-    if removed:
-        log.info("Startup cleanup: removed %d stale job folder(s) (>%dh old)", removed, _JOB_MAX_AGE_HOURS)
-
-
-_cleanup_old_job_dirs()
-
-
-# Tool resolution
-# Resolve yt-dlp, ffmpeg, ffprobe to absolute paths at import time.
-# This is the bulletproof fix for the yt-dlp RuntimeError: the exe lives
-# in the user-scripts dir which isn't on the system PATH, so we search
-# known locations and store the absolute path for all subprocess calls.
-
-def _resolve_tool(name: str) -> Optional[str]:
-    """Find an executable by name, searching PATH + known Windows install dirs."""
-    # 1. Try standard PATH lookup first
+def _find_exe(name: str) -> Optional[str]:
     found = shutil.which(name)
     if found:
-        return str(Path(found).resolve())
-
-    # 2. Search common Windows install locations for Python user-scripts
-    import site
-    candidate_dirs: list[Path] = []
-
+        return found
+    candidates = [Path(sys.prefix) / "Scripts", Path(sys.prefix) / "bin"]
     try:
-        user_site = site.getusersitepackages()
-        if user_site:
-            candidate_dirs.append(Path(user_site).parent / "Scripts")
+        import site
+        candidates.append(Path(site.getusersitepackages()).parent / "Scripts")
     except Exception:
         pass
-
-    # Also check the Python prefix Scripts dir
-    candidate_dirs.append(Path(site.ENABLE_USER_SITE and site.getusersitepackages() or "").parent / "Scripts")
-    candidate_dirs.append(Path(os.sys.prefix) / "Scripts")
-    candidate_dirs.append(Path(os.sys.prefix) / "bin")
-
-    # Common standalone install paths on Windows
     for drive in ("C:", "D:"):
-        candidate_dirs.append(Path(f"{drive}\\yt-dlp"))
-        candidate_dirs.append(Path(f"{drive}\\ffmpeg\\bin"))
-
-    for d in candidate_dirs:
-        if not d.is_dir():
-            continue
-        for ext in ("", ".exe", ".cmd", ".bat"):
-            candidate = d / f"{name}{ext}"
-            if candidate.is_file():
-                return str(candidate.resolve())
-
+        candidates += [Path(f"{drive}/ffmpeg/bin"), Path(f"{drive}/yt-dlp")]
+    for d in candidates:
+        for ext in ("", ".exe"):
+            p = d / f"{name}{ext}"
+            if p.is_file():
+                return str(p)
     return None
 
 
-def _resolve_all_tools() -> dict[str, Optional[str]]:
-    """Resolve all required tools and add their directories to PATH."""
-    tools = {}
-    for name in ("yt-dlp", "ffmpeg", "ffprobe"):
-        path = _resolve_tool(name)
-        tools[name] = path
-        if path:
-            tool_dir = str(Path(path).parent)
-            # Ensure the tool's directory is on PATH for any child processes
-            current_path = os.environ.get("PATH", "")
-            if tool_dir.lower() not in current_path.lower():
-                os.environ["PATH"] = tool_dir + os.pathsep + current_path
-            log.info("✓ %s → %s", name, path)
-        else:
-            log.warning("✗ '%s' not found — features that depend on it will fail", name)
-    return tools
+def _yt_dlp_cmd() -> Optional[list[str]]:
+    exe = _find_exe("yt-dlp")
+    if exe:
+        return [exe]
+    try:
+        import yt_dlp  # noqa: F401
+        return [sys.executable, "-m", "yt_dlp"]
+    except ImportError:
+        return None
 
 
-_TOOLS = _resolve_all_tools()
-YT_DLP_PATH: Optional[str] = _TOOLS.get("yt-dlp")
-FFMPEG_PATH: Optional[str] = _TOOLS.get("ffmpeg")
-FFPROBE_PATH: Optional[str] = _TOOLS.get("ffprobe")
+YT_DLP = _yt_dlp_cmd()
+FFMPEG = _find_exe("ffmpeg")
+FFPROBE = _find_exe("ffprobe")
+NODE = _find_exe("node") or _find_exe("deno")
 
-
-# Browser cookie support
-# YouTube often requires cookies to avoid "Sign in to confirm you're not a bot".
-# We auto-detect installed browsers and let the user pick one.
-
-_SUPPORTED_BROWSERS = ["chrome", "firefox", "edge", "brave", "opera", "vivaldi", "chromium", "safari"]
-
-def _detect_browsers() -> list[str]:
-    """Detect which supported browsers are likely installed."""
-    found: list[str] = []
-    if os.name == "nt":
-        # Windows: check common install paths
-        checks = {
-            "chrome":  [r"Google\Chrome\Application\chrome.exe"],
-            "edge":    [r"Microsoft\Edge\Application\msedge.exe"],
-            "firefox": [r"Mozilla Firefox\firefox.exe"],
-            "brave":   [r"BraveSoftware\Brave-Browser\Application\brave.exe"],
-            "opera":   [r"Opera\launcher.exe", r"Opera\opera.exe"],
-            "vivaldi": [r"Vivaldi\Application\vivaldi.exe"],
-        }
-        prog_dirs = [
-            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
-            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
-            os.environ.get("LOCALAPPDATA", ""),
-        ]
-        for browser, rel_paths in checks.items():
-            for base in prog_dirs:
-                if not base:
-                    continue
-                for rp in rel_paths:
-                    if Path(base, rp).exists():
-                        found.append(browser)
-                        break
-                if browser in found:
-                    break
+for _name, _val in (("yt-dlp", YT_DLP), ("ffmpeg", FFMPEG), ("ffprobe", FFPROBE)):
+    if _val:
+        log.info("found %-8s %s", _name, " ".join(_val) if isinstance(_val, list) else _val)
     else:
-        # macOS / Linux: just check if the binary is on PATH
-        for name in _SUPPORTED_BROWSERS:
-            if shutil.which(name) or shutil.which(f"{name}-browser"):
-                found.append(name)
-    return found
+        log.warning("MISSING %s - clipping will fail until it is installed", _name)
 
 
-DETECTED_BROWSERS: list[str] = _detect_browsers()
-if DETECTED_BROWSERS:
-    log.info("Detected browsers for cookie auth: %s", ", ".join(DETECTED_BROWSERS))
-else:
-    log.info("No browsers detected — cookie auth will be unavailable")
-
-
-def _require_tool(name: str) -> str:
-    """Return the resolved path for a tool, or raise with a helpful message."""
-    path = _TOOLS.get(name)
-    if not path:
-        raise RuntimeError(
-            f"'{name}' is not installed or not on PATH. "
-            f"Install it with: pip install {name}"
-            if name == "yt-dlp"
-            else f"'{name}' is not installed or not on PATH. "
-                 f"Download it from https://ffmpeg.org/download.html"
-        )
-    return path
-
-
-# App
-app = FastAPI(title="Clipify", version="2.1.0")
-
-# Serve static assets
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-
-# Models
-class JobStatus(str, Enum):
-    QUEUED = "queued"
-    DOWNLOADING = "downloading"
-    PROCESSING = "processing"
-    ZIPPING = "zipping"
-    DONE = "done"
-    FAILED = "failed"
-
-
-class ClipMode(str, Enum):
-    MANUAL = "manual"
-    AUTO = "auto"
-
-
-class ManualClip(BaseModel):
-    start: str
-    end: str
-
-class ClipRequest(BaseModel):
-    url: str
-    mode: ClipMode
-    clips: Optional[list[ManualClip]] = None
-    num_clips: Optional[int] = None    # (auto)
-    browser: Optional[str] = None      # browser for cookie auth (e.g. "chrome")
-
-    @field_validator("url")
-    @classmethod
-    def validate_url(cls, v: str) -> str:
-        v = v.strip()
-        if not re.match(
-            r"^(https?://)?(www\.)?(youtube\.com/watch\?v=|youtu\.be/|youtube\.com/shorts/)",
-            v,
-        ):
-            raise ValueError("Not a valid YouTube URL")
-        return v
-
-
-class JobInfo(BaseModel):
-    job_id: str
-    status: JobStatus
-    progress: str
-    clips: list[str]          # relative download paths
-    error: Optional[str] = None
-    error_detail: Optional[str] = None  # full traceback / cause chain
-    video_title: Optional[str] = None
-    thumbnail: Optional[str] = None
-    created_at: Optional[str] = None
-    elapsed_sec: Optional[float] = None
-    logs: list[str] = []      # timestamped activity feed
-
-
-# In-memory job store  (fine for single-user local app)
-jobs: dict[str, JobInfo] = {}
-# Track start times for elapsed computation
-_job_start: dict[str, datetime] = {}
-
-
-# Helpers
-def _ts_to_seconds(ts: str) -> float:
-    """Convert HH:MM:SS or MM:SS or SS to seconds.  Raises ValueError on bad input."""
+def _tool_version(cmd: list[str], flag: str) -> Optional[str]:
     try:
-        parts = ts.strip().split(":")
-        parts = [float(p) for p in parts]
-        if len(parts) == 3:
-            return parts[0] * 3600 + parts[1] * 60 + parts[2]
-        if len(parts) == 2:
-            return parts[0] * 60 + parts[1]
-        if len(parts) == 1:
-            return parts[0]
-    except (ValueError, IndexError):
-        pass
-    raise ValueError(f"Invalid timestamp: '{ts}' — expected HH:MM:SS, MM:SS, or SS")
-
-
-def _seconds_to_ts(sec: float) -> str:
-    """Convert seconds to HH:MM:SS.mmm"""
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = sec % 60
-    return f"{h:02d}:{m:02d}:{s:06.3f}"
-
-
-def _run(
-    cmd: list[str],
-    *,
-    check: bool = True,
-    timeout: Optional[int] = None,
-) -> subprocess.CompletedProcess:
-    """Run a subprocess, capture output.  On failure, raise with stderr."""
-    log.info("CMD: %s", " ".join(cmd[:6]) + (" …" if len(cmd) > 6 else ""))
-    try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-            env=os.environ.copy(),
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(
-            f"{Path(cmd[0]).stem} timed out after {timeout}s — "
-            "the video may be too large or the network too slow"
-        )
-    except FileNotFoundError:
-        tool_name = Path(cmd[0]).stem
-        raise RuntimeError(
-            f"'{tool_name}' executable not found at '{cmd[0]}'. "
-            f"Please make sure it's installed and accessible."
-        )
-
-    if check and result.returncode != 0:
-        stderr = result.stderr.strip()
-        stdout = result.stdout.strip()
-        detail = stderr or stdout or f"Command exited with code {result.returncode}"
-        tool_name = Path(cmd[0]).stem
-        log.error("CMD FAILED [%s]: %s", tool_name, detail[-500:])
-        raise RuntimeError(f"{tool_name} failed: {detail[-500:]}")
-    return result
-
-
-def _get_video_duration(path: str) -> float:
-    """Get duration of a video file in seconds via ffprobe."""
-    ffprobe = _require_tool("ffprobe")
-    result = _run([
-        ffprobe, "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        path,
-    ], timeout=30)
-    try:
-        return float(result.stdout.strip())
-    except ValueError:
-        raise RuntimeError(f"ffprobe returned invalid duration: {result.stdout.strip()!r}")
-
-
-def _sanitize_filename(name: str) -> str:
-    """Remove characters that are invalid in Windows filenames."""
-    # Strip non-ASCII to avoid encoding issues on some systems
-    cleaned = name.encode("ascii", errors="ignore").decode("ascii")
-    cleaned = re.sub(r'[<>:"/\\|?*]', '', cleaned).strip()
-    # Replace spaces/runs of whitespace with underscores for URL safety
-    cleaned = re.sub(r'\s+', '_', cleaned)
-    # Remove leading/trailing underscores or dots
-    cleaned = cleaned.strip('_.')
-    # Truncate and fallback
-    cleaned = cleaned[:80]
-    return cleaned if cleaned else "clip"
-
-
-# Nvenc detection
-_nvenc_available: Optional[bool] = None
-
-def _check_nvenc() -> bool:
-    """Test if h264_nvenc is available on this system."""
-    global _nvenc_available
-    if _nvenc_available is not None:
-        return _nvenc_available
-    ffmpeg = _TOOLS.get("ffmpeg")
-    if not ffmpeg:
-        _nvenc_available = False
-        return False
-    try:
-        result = _run([
-            ffmpeg, "-hide_banner", "-f", "lavfi", "-i", "nullsrc=s=256x256:d=1",
-            "-c:v", "h264_nvenc", "-f", "null", "-",
-        ], check=False, timeout=15)
-        _nvenc_available = result.returncode == 0
+        r = subprocess.run(cmd + [flag], capture_output=True, text=True, timeout=15,
+                           encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+        line = r.stdout.strip().splitlines()
+        return line[0][:80] if line else None
     except Exception:
-        _nvenc_available = False
-    log.info("NVENC available: %s", _nvenc_available)
-    return _nvenc_available
+        return None
 
 
-# Core pipeline
+_versions: dict[str, Optional[str]] = {}
+_nvenc: Optional[bool] = None
 
-def fetch_video_info(url: str, browser: Optional[str] = None) -> dict:
-    """Fetch video metadata (title, thumbnail, duration) via --dump-json."""
-    yt_dlp = _require_tool("yt-dlp")
-    cmd = [
-        yt_dlp, "--no-playlist", "--skip-download",
-        "--dump-json",
-        "--no-warnings",
-        "--js-runtimes", "node",
-    ]
-    if browser:
-        cmd += ["--cookies-from-browser", browser]
-    cmd.append(url)
-    result = _run(cmd, timeout=60)
 
-    try:
-        info = json.loads(result.stdout)
-        title = info.get("title", "Untitled")
-        thumb = info.get("thumbnail", "")
-        duration = info.get("duration")
-        return {"title": title, "thumbnail": thumb, "duration": duration}
-    except (json.JSONDecodeError, KeyError):
-        # Fallback: try simple --print approach
-        log.warning("--dump-json parse failed, falling back to --print")
-        cmd2 = [
-            yt_dlp, "--no-playlist", "--skip-download",
-            "--print", "%(title)s",
-            "--print", "%(thumbnail)s",
-            "--js-runtimes", "node",
-        ]
-        if browser:
-            cmd2 += ["--cookies-from-browser", browser]
-        cmd2.append(url)
-        result2 = _run(cmd2, timeout=60)
-        lines = result2.stdout.strip().splitlines()
-        title = lines[0] if len(lines) > 0 else "Untitled"
-        thumb = lines[1] if len(lines) > 1 else ""
-        return {"title": title, "thumbnail": thumb, "duration": None}
-
-
-def download_video(url: str, job_dir: Path, job: JobInfo, browser: Optional[str] = None) -> Path:
-    """Download best mp4+m4a via yt-dlp, return path to merged file."""
-    yt_dlp = _require_tool("yt-dlp")
-    output_template = str(job_dir / "source.%(ext)s")
-    cmd = [
-        yt_dlp,
-        "--no-playlist",
-        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-        "--merge-output-format", "mp4",
-        "--no-mtime",
-        "--js-runtimes", "node",
-        "-o", output_template,
-    ]
-    if browser:
-        cmd += ["--cookies-from-browser", browser]
-    cmd.append(url)
-
-    log.info("Downloading: %s", url)
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=os.environ.copy(),
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except FileNotFoundError:
-        raise RuntimeError(
-            f"yt-dlp executable not found at '{yt_dlp}'. "
-            "Please reinstall with: pip install yt-dlp"
-        )
-
-    last_pct = ""
-    output_lines = []
-    for line in proc.stdout:
-        line = line.strip()
-        if line:
-            output_lines.append(line)
-            if len(output_lines) > 20:
-                output_lines.pop(0)
-        # Parse yt-dlp percentage lines like "[download]  45.2% of ..."
-        if "[download]" in line and "%" in line:
-            match = re.search(r'(\d+\.?\d*)%', line)
-            if match and match.group(1) != last_pct:
-                last_pct = match.group(1)
-                job.progress = f"Downloading… {last_pct}%"
-
-    proc.wait()
-
-    if proc.returncode != 0:
-        err = "\n".join(output_lines) or "Unknown error"
-        if "Sign in" in err or "age" in err.lower():
-            raise RuntimeError("This video requires age verification or sign-in — yt-dlp cannot download it")
-        if "Private video" in err or "private" in err.lower():
-            raise RuntimeError("This video is private and cannot be downloaded")
-        if "Video unavailable" in err or "unavailable" in err.lower():
-            raise RuntimeError("This video is unavailable — it may have been removed or is region-locked")
-        if "HTTP Error 429" in err or "Too Many Requests" in err:
-            raise RuntimeError("YouTube rate limit hit — please wait a few minutes and try again")
-        if "Could not copy" in err and "cookie database" in err:
-            raise RuntimeError("Could not access browser cookies. Please close your browser completely and try again, or select a different browser in the UI.")
-        if "Failed to decrypt with DPAPI" in err:
-            raise RuntimeError("Could not decrypt browser cookies due to Windows/browser security. Please try a different browser in the UI.")
-        raise RuntimeError(f"yt-dlp download failed: {err[-500:]}")
-
-    # Find the downloaded file
-    for f in job_dir.iterdir():
-        if f.name.startswith("source") and f.suffix == ".mp4":
-            log.info("Downloaded: %s (%.1f MB)", f.name, f.stat().st_size / 1e6)
-            return f
-    raise FileNotFoundError("yt-dlp did not produce an mp4 file — the video format may be unsupported")
-
-
-def download_video_section(
-    url: str,
-    job_dir: Path,
-    start_ts: str,
-    end_ts: str,
-    output_stem: str,
-    job: JobInfo,
-    browser: Optional[str] = None,
-) -> Path:
-    """
-    Download only a specific time range from a YouTube video using
-    yt-dlp's --download-sections flag.  This avoids downloading the
-    entire video when only a short clip is needed.
-    """
-    yt_dlp = _require_tool("yt-dlp")
-    output_template = str(job_dir / f"{output_stem}.%(ext)s")
-    section_spec = f"*{start_ts}-{end_ts}"
-    cmd = [
-        yt_dlp,
-        "--no-playlist",
-        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
-        "--merge-output-format", "mp4",
-        "--no-mtime",
-        "--js-runtimes", "node",
-        "--download-sections", section_spec,
-        "--force-keyframes-at-cuts",
-        "-o", output_template,
-    ]
-    if browser:
-        cmd += ["--cookies-from-browser", browser]
-    cmd.append(url)
-
-    log.info("Downloading section %s → %s", start_ts, end_ts)
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=os.environ.copy(),
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except FileNotFoundError:
-        raise RuntimeError(
-            f"yt-dlp executable not found at '{yt_dlp}'. "
-            "Please reinstall with: pip install yt-dlp"
-        )
-
-    last_pct = ""
-    output_lines = []
-    for line in proc.stdout:
-        line = line.strip()
-        if line:
-            output_lines.append(line)
-            if len(output_lines) > 20:
-                output_lines.pop(0)
-        if "[download]" in line and "%" in line:
-            match = re.search(r'(\d+\.?\d*)%', line)
-            if match and match.group(1) != last_pct:
-                last_pct = match.group(1)
-                job.progress = f"Downloading section… {last_pct}%"
-
-    proc.wait()
-
-    if proc.returncode != 0:
-        err = "\n".join(output_lines) or "Unknown error"
-        if "Sign in" in err or "age" in err.lower():
-            raise RuntimeError("This video requires age verification or sign-in — yt-dlp cannot download it")
-        if "Private video" in err or "private" in err.lower():
-            raise RuntimeError("This video is private and cannot be downloaded")
-        if "Video unavailable" in err or "unavailable" in err.lower():
-            raise RuntimeError("This video is unavailable — it may have been removed or is region-locked")
-        if "HTTP Error 429" in err or "Too Many Requests" in err:
-            raise RuntimeError("YouTube rate limit hit — please wait a few minutes and try again")
-        if "Could not copy" in err and "cookie database" in err:
-            raise RuntimeError("Could not access browser cookies. Please close your browser completely and try again, or select a different browser in the UI.")
-        if "Failed to decrypt with DPAPI" in err:
-            raise RuntimeError("Could not decrypt browser cookies due to Windows/browser security. Please try a different browser in the UI.")
-        raise RuntimeError(f"yt-dlp section download failed: {err[-500:]}")
-
-    # Find the downloaded file — yt-dlp may append section info to the filename
-    candidates = sorted(
-        [f for f in job_dir.iterdir() if f.name.startswith(output_stem) and f.suffix == ".mp4"],
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )
-    if candidates:
-        result = candidates[0]
-        log.info("Section downloaded: %s (%.1f MB)", result.name, result.stat().st_size / 1e6)
-        return result
-    raise FileNotFoundError("yt-dlp --download-sections did not produce an mp4 file")
-
-
-def generate_auto_clips(
-    video_duration: float,
-    n: int,
-) -> list[tuple[float, float]]:
-    """
-    Divide the video duration by the number of clips,
-    creating N sequential clips of equal length.
-    """
-    if video_duration <= 0 or n <= 0:
-        return []
-
-    clip_len = video_duration / n
-    clips: list[tuple[float, float]] = []
-    
-    for i in range(n):
-        start = i * clip_len
-        end = (i + 1) * clip_len
-        clips.append((start, end))
-
-    log.info("Split %.1fs video into %d clips of %.1fs each", video_duration, n, clip_len)
-    return clips
-
-
-def _build_ffmpeg_cmd(
-    source: Path,
-    output: Path,
-    start_sec: float,
-    duration: float,
-    *,
-    use_nvenc: bool,
-) -> list[str]:
-    """Build the ffmpeg command for a given encoder."""
-    ffmpeg = _require_tool("ffmpeg")
-    cmd = [ffmpeg, "-y"]
-    if use_nvenc:
-        cmd += ["-hwaccel", "cuda"]
-    cmd += [
-        "-ss", _seconds_to_ts(start_sec),
-        "-i", str(source),
-        "-t", f"{duration:.3f}",
-        "-vf", "crop=ih*9/16:ih",
-    ]
-    if use_nvenc:
-        cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"]
-    else:
-        cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "19"]
-    cmd += ["-c:a", "copy", "-movflags", "+faststart", str(output)]
-    return cmd
-
-
-def crop_clip(
-    source: Path,
-    output: Path,
-    start_sec: float,
-    end_sec: float,
-) -> None:
-    """
-    Cut + crop a segment to 9:16 vertical.
-    Tries NVENC first; auto-falls back to libx264 if GPU encoding fails.
-    """
-    duration = end_sec - start_sec
-    use_nvenc = _check_nvenc()
-
-    cmd = _build_ffmpeg_cmd(source, output, start_sec, duration, use_nvenc=use_nvenc)
-    try:
-        _run(cmd, timeout=600)
-        return
-    except RuntimeError:
-        if not use_nvenc:
-            raise  # CPU encoding also failed — bail out
-        log.warning("NVENC failed on this clip, falling back to libx264")
-
-    # Libx264 fallback
-    cmd_fallback = _build_ffmpeg_cmd(source, output, start_sec, duration, use_nvenc=False)
-    _run(cmd_fallback, timeout=600)
-
-
-def crop_to_vertical(
-    source: Path,
-    output: Path,
-) -> None:
-    """
-    Crop an already-trimmed video to 9:16 vertical (center crop).
-    Used for section-downloaded files that don't need time seeking.
-    Tries NVENC first; auto-falls back to libx264.
-    """
-    ffmpeg = _require_tool("ffmpeg")
-    use_nvenc = _check_nvenc()
-
-    def _build(nvenc: bool) -> list[str]:
-        cmd = [ffmpeg, "-y"]
-        if nvenc:
-            cmd += ["-hwaccel", "cuda"]
-        cmd += ["-i", str(source), "-vf", "crop=ih*9/16:ih"]
-        if nvenc:
-            cmd += ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"]
-        else:
-            cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "19"]
-        cmd += ["-c:a", "copy", "-movflags", "+faststart", str(output)]
-        return cmd
-
-    if use_nvenc:
-        try:
-            _run(_build(True), timeout=600)
-            return
-        except RuntimeError:
-            log.warning("NVENC failed, falling back to libx264")
-
-    _run(_build(False), timeout=600)
-
-
-def make_zip(files: list[Path], zip_path: Path) -> None:
-    """Package clip files into a .zip archive."""
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for f in files:
-            zf.write(f, f.name)
-
-
-def cleanup_source(job_dir: Path) -> None:
-    """Delete the large source video to reclaim disk space."""
-    for f in job_dir.iterdir():
-        if f.name.startswith("source"):
-            size_mb = f.stat().st_size / 1e6
-            f.unlink(missing_ok=True)
-            log.info("Cleaned up source: %s (%.1f MB freed)", f.name, size_mb)
-
-
-def _log_to_job(job_id: str, message: str) -> None:
-    """Push a timestamped log entry to the job's activity feed."""
-    job = jobs.get(job_id)
-    if job:
-        ts = datetime.now().strftime("%H:%M:%S")
-        job.logs.append(f"[{ts}] {message}")
-        # Keep last 50 entries to avoid memory bloat
-        if len(job.logs) > 50:
-            job.logs = job.logs[-50:]
-
-
-def _update_elapsed(job_id: str) -> None:
-    """Update elapsed time on a job."""
-    job = jobs.get(job_id)
-    start = _job_start.get(job_id)
-    if job and start:
-        job.elapsed_sec = round(
-            (datetime.now(timezone.utc) - start).total_seconds(), 1
-        )
-
-
-# Unified pipeline
-
-def _process_job(
-    job_id: str,
-    url: str,
-    clip_segments: Optional[list[tuple[str, str, float, float]]] = None,
-    num_auto_clips: Optional[int] = None,
-    browser: Optional[str] = None,
-) -> None:
-    """
-    Unified background worker for both manual and auto clip modes.
-
-    For manual mode, pass `clip_segments` as [(start_str, end_str, start_sec, end_sec), ...].
-    For auto mode, pass `num_auto_clips` as the desired clip count.
-    """
-    is_auto = num_auto_clips is not None
-    mode_label = "Auto" if is_auto else "Manual"
-    count_label = num_auto_clips if is_auto else len(clip_segments or [])
-
-    job = jobs[job_id]
-    job_dir = DOWNLOADS_DIR / job_id
-    job_dir.mkdir(exist_ok=True)
-    _log_to_job(job_id, f"Job started — {mode_label} mode ({count_label} clips)")
-    _log_to_job(job_id, f"URL: {url}")
-
-    try:
-        # 0. fetch metadata
-        try:
-            _log_to_job(job_id, "Fetching video metadata…")
-            info = fetch_video_info(url, browser=browser)
-            job.video_title = info["title"]
-            job.thumbnail = info["thumbnail"]
-            _log_to_job(job_id, f"Video: {info['title']}")
-        except Exception as e:
-            _log_to_job(job_id, f"⚠ Metadata fetch skipped: {e}")
-
-        safe_title = _sanitize_filename(job.video_title or "clip")
-        encoder = "NVENC (GPU)" if _check_nvenc() else "libx264 (CPU)"
-        clip_paths: list[Path] = []
-
-        if is_auto:
-            # ━━ AUTO MODE: download full video, then split ━━
-            job.status = JobStatus.DOWNLOADING
-            job.progress = "Downloading full video…"
-            _log_to_job(job_id, "Auto mode → downloading full video…")
-            _log_to_job(job_id, "Format: best mp4 video + m4a audio, merged to mp4")
-            _update_elapsed(job_id)
-            source = download_video(url, job_dir, job, browser=browser)
-            file_size = source.stat().st_size / 1e6
-            _log_to_job(job_id, f"Download complete: {file_size:.1f} MB")
-
-            job.status = JobStatus.PROCESSING
-            _update_elapsed(job_id)
-            job.progress = "Dividing video into equal clips…"
-            duration = _get_video_duration(str(source))
-            _log_to_job(job_id, f"Video duration: {duration:.1f}s ({duration/60:.1f} min)")
-            _log_to_job(job_id, f"Dividing into {num_auto_clips} equal segments…")
-            selected = generate_auto_clips(duration, num_auto_clips)
-
-            if not selected:
-                raise RuntimeError("Could not extract any clips. The video may be too short.")
-
-            clip_segments = []
-            for i, (s, e) in enumerate(selected, 1):
-                _log_to_job(job_id, f"  Clip {i}: {s:.1f}s → {e:.1f}s ({e-s:.1f}s)")
-                clip_segments.append((f"{s:.1f}s", f"{e:.1f}s", s, e))
-
-            _log_to_job(job_id, f"Encoder: {encoder}")
-            _log_to_job(job_id, "Crop filter: crop=ih*9/16:ih (9:16 center crop)")
-            total = len(clip_segments)
-            for idx, (s_str, e_str, s_sec, e_sec) in enumerate(clip_segments, 1):
-                clip_duration = e_sec - s_sec
-                job.progress = f"Encoding clip {idx} of {total} ({encoder})…"
-                _log_to_job(job_id, f"Encoding clip {idx}/{total}: {s_str} → {e_str} ({clip_duration:.1f}s)")
-                _update_elapsed(job_id)
-                clip_name = f"{safe_title}_{idx:02d}.mp4"
-                clip_path = job_dir / clip_name
-                crop_clip(source, clip_path, s_sec, e_sec)
-                out_size = clip_path.stat().st_size / 1e6
-                _log_to_job(job_id, f"  → {clip_name} ({out_size:.1f} MB)")
-                clip_paths.append(clip_path)
-
-            _log_to_job(job_id, "Cleaning up source video…")
-            cleanup_source(job_dir)
-
-        else:
-            # ━━ MANUAL MODE: download only clipped sections ━━
-            _log_to_job(job_id, "Manual mode → downloading only the clipped sections (not the full video)")
-            _log_to_job(job_id, f"Encoder: {encoder}")
-            _log_to_job(job_id, "Crop filter: crop=ih*9/16:ih (9:16 center crop)")
-            total = len(clip_segments)
-
-            for idx, (s_str, e_str, s_sec, e_sec) in enumerate(clip_segments, 1):
-                clip_duration = e_sec - s_sec
-
-                # Download just this section
-                job.status = JobStatus.DOWNLOADING
-                job.progress = f"Downloading clip {idx}/{total} ({s_str} → {e_str})…"
-                _log_to_job(job_id, f"Downloading clip {idx}/{total}: {s_str} → {e_str} ({clip_duration:.1f}s)")
-                _update_elapsed(job_id)
-                section_stem = f"section_{idx:02d}"
-                section_path = download_video_section(
-                    url, job_dir, s_str, e_str, section_stem, job, browser=browser,
-                )
-                sec_size = section_path.stat().st_size / 1e6
-                _log_to_job(job_id, f"  Section downloaded: {sec_size:.1f} MB")
-
-                # Crop to 9:16 vertical
-                job.status = JobStatus.PROCESSING
-                job.progress = f"Cropping clip {idx}/{total} to 9:16 ({encoder})…"
-                _log_to_job(job_id, f"Cropping clip {idx}/{total} to 9:16 vertical…")
-                _update_elapsed(job_id)
-                clip_name = f"{safe_title}_{idx:02d}.mp4"
-                clip_path = job_dir / clip_name
-                crop_to_vertical(section_path, clip_path)
-                out_size = clip_path.stat().st_size / 1e6
-                _log_to_job(job_id, f"  → {clip_name} ({out_size:.1f} MB)")
-                clip_paths.append(clip_path)
-
-                # Delete the section source immediately
-                section_path.unlink(missing_ok=True)
-                _log_to_job(job_id, f"  Cleaned up section source")
-
-        # 5. package
-        if len(clip_paths) > 1:
-            job.status = JobStatus.ZIPPING
-            job.progress = "Packaging clips into ZIP…"
-            _log_to_job(job_id, f"Creating ZIP archive with {len(clip_paths)} clips…")
-            _update_elapsed(job_id)
-            zip_name = f"{safe_title}_clips.zip"
-            zip_path = job_dir / zip_name
-            make_zip(clip_paths, zip_path)
-            zip_size = zip_path.stat().st_size / 1e6
-            _log_to_job(job_id, f"ZIP created: {zip_name} ({zip_size:.1f} MB)")
-            job.clips = [f"/download/{job_id}/{quote(zip_name)}"]
-            for cp in clip_paths:
-                job.clips.append(f"/download/{job_id}/{quote(cp.name)}")
-        elif len(clip_paths) == 1:
-            job.clips = [f"/download/{job_id}/{quote(clip_paths[0].name)}"]
-
-        job.status = JobStatus.DONE
-        job.progress = f"Done! {len(clip_paths)} clip(s) ready."
-        _log_to_job(job_id, "✓ Job completed successfully")
-        _update_elapsed(job_id)
-        log.info("Job %s complete: %d %s clips", job_id, len(clip_paths), mode_label.lower())
-
-    except Exception as exc:
-        job.status = JobStatus.FAILED
-        job.error = str(exc)
-        job.error_detail = traceback.format_exc()
-        job.progress = f"Error: {exc}"
-        _log_to_job(job_id, f"✗ FAILED: {exc}")
-        tb_lines = traceback.format_exc().splitlines()
-        _log_to_job(job_id, f"Cause: {tb_lines[-1] if tb_lines else 'unknown'}")
-        _update_elapsed(job_id)
-        log.exception("Job %s failed", job_id)
-
-
-def process_manual(job_id: str, url: str, clips: list[ManualClip], browser: Optional[str] = None) -> None:
-    """Background task: manual batch-clip mode."""
-    # Pre-validate time ranges
-    parsed_clips: list[tuple[str, str, float, float]] = []
-    for c in clips:
-        start_sec = _ts_to_seconds(c.start)
-        end_sec = _ts_to_seconds(c.end)
-        if start_sec >= end_sec:
-            job = jobs[job_id]
-            job.status = JobStatus.FAILED
-            job.error = f"Start time ({c.start}) must be before end time ({c.end})"
-            job.progress = f"Error: {job.error}"
-            _log_to_job(job_id, f"✗ FAILED: {job.error}")
-            return
-        parsed_clips.append((c.start, c.end, start_sec, end_sec))
-
-    _process_job(job_id, url, clip_segments=parsed_clips, browser=browser)
-
-
-def process_auto(job_id: str, url: str, num_clips: int, browser: Optional[str] = None) -> None:
-    """Background task: auto random-clip mode."""
-    _process_job(job_id, url, num_auto_clips=num_clips, browser=browser)
-
-
-# Api routes
-
-@app.get("/")
-async def serve_index():
-    return FileResponse(str(STATIC_DIR / "index.html"))
-
-
-@app.get("/api/health")
-async def health_check():
-    """Report tool availability and versions — useful for frontend diagnostics."""
-    tool_status = {}
-    for name, path in _TOOLS.items():
-        entry = {"found": path is not None, "path": path, "version": None}
-        if path:
+def nvenc_available() -> bool:
+    """Probe once whether the NVIDIA hardware encoder works."""
+    global _nvenc
+    if _nvenc is None:
+        _nvenc = False
+        if FFMPEG:
             try:
-                if name == "yt-dlp":
-                    r = _run([path, "--version"], check=False, timeout=10)
-                else:
-                    r = _run([path, "-version"], check=False, timeout=10)
-                first_line = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
-                entry["version"] = first_line[:80]
+                r = subprocess.run(
+                    [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                     "-i", "color=black:s=256x256:d=0.2", "-c:v", "h264_nvenc",
+                     "-f", "null", "-"],
+                    capture_output=True, timeout=20, creationflags=NO_WINDOW)
+                _nvenc = r.returncode == 0
             except Exception:
-                entry["version"] = "unknown"
-        tool_status[name] = entry
+                pass
+        log.info("Encoder: %s", "NVENC (GPU)" if _nvenc else "libx264 (CPU)")
+    return _nvenc
 
-    nvenc = _check_nvenc()
+
+# ---------------------------------------------------------------- helpers
+
+
+def ts_to_seconds(ts: str) -> float:
+    try:
+        parts = [float(p) for p in ts.strip().split(":")]
+    except ValueError:
+        parts = []
+    if 1 <= len(parts) <= 3:
+        total = 0.0
+        for p in parts:
+            total = total * 60 + p
+        return total
+    raise ValueError(f"Invalid timestamp '{ts}' - use HH:MM:SS, MM:SS or SS")
+
+
+def sanitize(name: str) -> str:
+    cleaned = name.encode("ascii", errors="ignore").decode("ascii")
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("_.")[:60]
+    return cleaned or "clip"
+
+
+YT_URL_RE = re.compile(
+    r"^(https?://)?((www|m|music)\.)?(youtube\.com/(watch\?|shorts/|live/)|youtu\.be/)",
+    re.I,
+)
+
+
+def cookie_args(browser: Optional[str]) -> list[str]:
+    # yt-dlp rewrites the cookie file it is given, so hand it a throwaway copy:
+    # the user's cookies.txt is never modified (or corrupted if yt-dlp is killed).
+    if COOKIES_FILE.is_file() and COOKIES_FILE.stat().st_size > 0:
+        fd, tmp = tempfile.mkstemp(prefix="cookies_", suffix=".txt", dir=WORK_DIR)
+        os.close(fd)
+        shutil.copyfile(COOKIES_FILE, tmp)
+        return ["--cookies", tmp]
+    if browser:
+        return ["--cookies-from-browser", browser]
+    return []
+
+
+def ytdlp_base(browser: Optional[str]) -> list[str]:
+    if not YT_DLP:
+        raise RuntimeError("yt-dlp is not installed. Install it with: pip install yt-dlp")
+    cmd = YT_DLP + ["--no-playlist", "--no-warnings", "--no-mtime"]
+    if NODE:
+        cmd += ["--js-runtimes", Path(NODE).stem.lower()]
+    return cmd + cookie_args(browser)
+
+
+FORMAT = (
+    f"bv*[height<={MAX_HEIGHT}][vcodec^=avc1]+ba[ext=m4a]/"
+    f"bv*[height<={MAX_HEIGHT}][ext=mp4]+ba[ext=m4a]/"
+    f"b[height<={MAX_HEIGHT}][ext=mp4]/b[height<={MAX_HEIGHT}]/b"
+)
+
+# Center-crop to 9:16 (even width; untouched if the video is already narrow)
+CROP = "crop=w='min(iw,trunc(ih*9/16/2)*2)':h=ih"
+
+
+def friendly_ytdlp_error(output: str) -> str:
+    low = output.lower()
+    if "could not copy" in low and "cookie" in low:
+        return "Could not read browser cookies. Close that browser completely or pick another one."
+    if "dpapi" in low:
+        return "Could not decrypt browser cookies. Pick a different browser, or export cookies.txt."
+    if "private video" in low:
+        return "This video is private and cannot be downloaded."
+    if "sign in to confirm" in low or "not a bot" in low:
+        return "YouTube wants a sign-in (bot check). Select your browser for cookies and retry."
+    if "age" in low and "sign in" in low:
+        return "This video is age-restricted. Select a signed-in browser for cookies and retry."
+    if "429" in low or "too many requests" in low:
+        return "YouTube rate limit hit. Wait a few minutes and try again."
+    if "video unavailable" in low:
+        return "This video is unavailable - removed or region-locked."
+    tail = "\n".join(output.strip().splitlines()[-6:])
+    return f"yt-dlp failed: {tail[-500:]}"
+
+
+def run(cmd: list[str], timeout: int = 1800) -> subprocess.CompletedProcess:
+    log.info("run: %s", " ".join(Path(cmd[0]).name if i == 0 else c for i, c in enumerate(cmd[:6])))
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=timeout, env=CHILD_ENV, creationflags=NO_WINDOW)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout or f"exit code {r.returncode}").strip()[-800:])
+    return r
+
+
+# ---------------------------------------------------------------- jobs
+
+jobs: dict[str, dict] = {}
+jobs_lock = threading.Lock()
+work_queue: "queue.Queue[tuple[str, dict]]" = queue.Queue()
+
+
+def save_history() -> None:
+    with jobs_lock:
+        data = list(jobs.values())[-MAX_HISTORY:]
+    try:
+        tmp = HISTORY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        tmp.replace(HISTORY_FILE)
+    except Exception as e:
+        log.warning("Could not save history: %s", e)
+
+
+def load_history() -> None:
+    if not HISTORY_FILE.is_file():
+        return
+    try:
+        for j in json.loads(HISTORY_FILE.read_text(encoding="utf-8")):
+            if j.get("status") not in ("done", "failed"):
+                j["status"] = "failed"
+                j["error"] = j["progress"] = "Interrupted (server was stopped)"
+            if j.get("status") == "done":
+                # Drop clips that the user deleted from disk
+                out = Path(j.get("output_dir") or "")
+                names = [unquote(c.rsplit("/", 1)[-1]) for c in j.get("clips", [])]
+                if not any((out / n).is_file() for n in names if n.endswith(".mp4")):
+                    continue
+            jobs[j["job_id"]] = j
+    except Exception as e:
+        log.warning("Could not read history: %s", e)
+
+
+def new_job(url: str) -> dict:
+    job_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
     return {
-        "status": "ok" if all(t["found"] for t in tool_status.values()) else "degraded",
-        "tools": tool_status,
-        "nvenc": nvenc,
-        "browsers": DETECTED_BROWSERS,
+        "job_id": job_id, "url": url, "status": "queued", "progress": "Queued...",
+        "clips": [], "error": None, "error_detail": None, "video_title": None,
+        "thumbnail": None, "output_dir": None,
+        "created_at": datetime.now(timezone.utc).isoformat(), "elapsed_sec": 0, "logs": [],
     }
 
 
-@app.get("/api/auth/browsers")
-async def list_browsers():
-    """Return detected browsers that can supply YouTube cookies."""
-    return {"browsers": DETECTED_BROWSERS}
+def jlog(job: dict, msg: str) -> None:
+    job["logs"].append(f"[{datetime.now():%H:%M:%S}] {msg}")
+    del job["logs"][:-60]
+    log.info("[%s] %s", job["job_id"][-6:], msg)
 
 
-@app.post("/api/clip", response_model=JobInfo)
-async def create_clip(req: ClipRequest, bg: BackgroundTasks):
-    """Start a clipping job."""
-    # Pre-flight: ensure yt-dlp is available before queueing
-    if not YT_DLP_PATH:
-        raise HTTPException(
-            503,
-            "yt-dlp is not installed or not found on this system. "
-            "Install it with: pip install yt-dlp"
-        )
-    if not FFMPEG_PATH:
-        raise HTTPException(
-            503,
-            "ffmpeg is not installed or not found on this system. "
-            "Download it from https://ffmpeg.org/download.html"
-        )
-
-    job_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
-    now = datetime.now(timezone.utc)
-
-    job = JobInfo(
-        job_id=job_id,
-        status=JobStatus.QUEUED,
-        progress="Job queued…",
-        clips=[],
-        created_at=now.isoformat(),
-        elapsed_sec=0,
+def fetch_info(url: str, browser: Optional[str]) -> dict:
+    r = subprocess.run(
+        ytdlp_base(browser) + ["-f", FORMAT, "-J", url],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120, env=CHILD_ENV, creationflags=NO_WINDOW,
     )
-    jobs[job_id] = job
-    _job_start[job_id] = now
+    if r.returncode != 0:
+        raise RuntimeError(friendly_ytdlp_error(r.stderr + r.stdout))
+    return json.loads(r.stdout)
 
-    if req.mode == ClipMode.MANUAL:
-        if not req.clips or len(req.clips) == 0:
-            raise HTTPException(400, "clips required for manual mode")
-        bg.add_task(process_manual, job_id, req.url, req.clips, req.browser)
+
+def encoder_args(nvenc: bool) -> list[str]:
+    if nvenc:
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "21", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
+
+
+def encode(inputs: list[str], start: Optional[float], dur: Optional[float], out: Path,
+           headers: Optional[str] = None, timeout: int = 1800) -> None:
+    """Cut + 9:16 crop + encode in one ffmpeg pass. Falls back to CPU if NVENC fails."""
+    if not FFMPEG:
+        raise RuntimeError("ffmpeg is not installed or not on PATH (https://ffmpeg.org)")
+    remote = any(s.startswith("http") for s in inputs)
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
+    for src in inputs:
+        if src.startswith("http"):
+            # Fail fast (15 s without data) instead of hanging on a throttled stream
+            cmd += ["-rw_timeout", "15000000"]
+            if headers:
+                cmd += ["-headers", headers]
+        if start:
+            cmd += ["-ss", f"{start:.3f}"]
+        cmd += ["-i", src]
+    if dur:
+        cmd += ["-t", f"{dur:.3f}"]
+    if len(inputs) == 2:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0"]
     else:
-        if not req.num_clips or req.num_clips < 1:
-            raise HTTPException(400, "num_clips must be >= 1 for auto mode")
-        if req.num_clips > 20:
-            raise HTTPException(400, "Maximum 20 clips at a time")
-        bg.add_task(process_auto, job_id, req.url, req.num_clips, req.browser)
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+    tail = ["-vf", CROP, "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out)]
 
-    log.info("Created job %s [%s]", job_id, req.mode.value)
-    return job
-
-
-@app.get("/api/status/{job_id}", response_model=JobInfo)
-async def get_status(job_id: str):
-    """Poll job status."""
-    if job_id not in jobs:
-        raise HTTPException(404, "Job not found")
-    _update_elapsed(job_id)
-    return jobs[job_id]
+    if nvenc_available():
+        try:
+            run(cmd + encoder_args(True) + tail, timeout)
+            return
+        except RuntimeError as e:
+            msg = str(e).lower()
+            if remote and any(k in msg for k in ("timed out", "403", "error opening", "i/o error",
+                                                 "input/output")):
+                raise  # network problem, not an encoder problem
+            log.warning("NVENC failed (%s) - retrying on CPU", str(e)[:120])
+    run(cmd + encoder_args(False) + tail, timeout)
 
 
-@app.get("/api/jobs")
-async def list_jobs():
-    """List all jobs (most recent first)."""
-    return list(reversed(jobs.values()))
+def download_full(job: dict, url: str, browser: Optional[str], work: Path) -> Path:
+    """Download the whole video (<= MAX_HEIGHT) with yt-dlp's reliable chunked downloader."""
+    jlog(job, f"Downloading video (max {MAX_HEIGHT}p)...")
+    job["status"] = "downloading"
+    ytdlp_download(job, ytdlp_base(browser) + [
+        "-f", FORMAT, "--merge-output-format", "mp4", "--newline",
+        "-o", str(work / "source.%(ext)s"), url], "Downloading...")
+    src = next((p for p in work.iterdir() if p.name.startswith("source.")
+                and p.suffix in (".mp4", ".mkv", ".webm")), None)
+    if not src:
+        raise RuntimeError("yt-dlp finished but produced no video file")
+    jlog(job, f"Downloaded {src.stat().st_size / 1e6:.1f} MB")
+    job["status"] = "processing"
+    return src
 
 
-@app.get("/download/{job_id}/{filename}")
-async def download_file(job_id: str, filename: str):
-    """Serve a processed clip or zip."""
-    # Sanitise to prevent path traversal
-    safe_name = Path(filename).name
-    file_path = DOWNLOADS_DIR / job_id / safe_name
-    if not file_path.exists():
-        raise HTTPException(404, "File not found")
-    media_type = "application/zip" if safe_name.endswith(".zip") else "video/mp4"
-    return FileResponse(
-        str(file_path),
-        media_type=media_type,
-        filename=safe_name,
-    )
+def ytdlp_download(job: dict, args: list[str], label: str) -> None:
+    """Run yt-dlp, streaming its % progress into the job."""
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", env=CHILD_ENV,
+                            creationflags=NO_WINDOW)
+    tail: list[str] = []
+    for line in proc.stdout:  # type: ignore[union-attr]
+        line = line.strip()
+        if not line:
+            continue
+        tail = (tail + [line])[-25:]
+        m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
+        if m:
+            job["progress"] = f"{label} {m.group(1)}%"
+    if proc.wait() != 0:
+        raise RuntimeError(friendly_ytdlp_error("\n".join(tail)))
 
 
-@app.delete("/api/job/{job_id}")
-async def delete_job(job_id: str):
-    """Clean up a job's files and remove from memory."""
-    job_dir = DOWNLOADS_DIR / job_id
-    if job_dir.exists():
-        shutil.rmtree(job_dir, ignore_errors=True)
-    jobs.pop(job_id, None)
-    _job_start.pop(job_id, None)
-    log.info("Deleted job %s", job_id)
-    return {"detail": "deleted"}
+def process(job: dict, req: dict) -> None:
+    started = datetime.now(timezone.utc)
+    work = WORK_DIR / job["job_id"]
+    work.mkdir(exist_ok=True)
+    browser = req.get("browser") or None
+    url = req["url"]
+
+    def tick() -> None:
+        job["elapsed_sec"] = round((datetime.now(timezone.utc) - started).total_seconds(), 1)
+
+    try:
+        # 1. metadata (also gives direct stream URLs)
+        job["status"], job["progress"] = "downloading", "Fetching video info..."
+        jlog(job, f"URL: {url}")
+        info = fetch_info(url, browser)
+        title = info.get("title") or "video"
+        job["video_title"], job["thumbnail"] = title, info.get("thumbnail")
+        duration = float(info.get("duration") or 0)
+        jlog(job, f"Video: {title} ({duration / 60:.1f} min)")
+
+        out_dir = OUTPUT_DIR / f"{sanitize(title)}_{datetime.now():%Y%m%d_%H%M%S}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        job["output_dir"] = str(out_dir)
+        jlog(job, f"Saving to: {out_dir}")
+        jlog(job, f"Encoder: {'NVENC (GPU)' if nvenc_available() else 'libx264 (CPU)'}")
+        base = sanitize(title)
+
+        # 2. work out the segments
+        if req["mode"] == "auto":
+            n = int(req["num_clips"])
+            if duration <= 0:
+                raise RuntimeError("Could not read the video length (live streams are not supported)")
+            seg = duration / n
+            segments = [(i * seg, seg) for i in range(n)]
+        else:
+            segments = []
+            for c in req["clips"]:
+                s, e = ts_to_seconds(c["start"]), ts_to_seconds(c["end"])
+                if e <= s:
+                    raise RuntimeError(f"Start ({c['start']}) must be before end ({c['end']})")
+                if duration and s >= duration:
+                    raise RuntimeError(f"Start {c['start']} is past the end of the video")
+                segments.append((s, (min(e, duration) if duration else e) - s))
+
+        total = len(segments)
+        clip_paths: list[Path] = []
+
+        # 3. produce the clips
+        if req["mode"] == "auto":
+            # Whole video is needed anyway: download once (<= MAX_HEIGHT), then cut locally.
+            src = download_full(job, url, browser, work)
+            for i, (s, d) in enumerate(segments, 1):
+                job["progress"] = f"Encoding clip {i} of {total}..."
+                tick()
+                out = out_dir / f"{base}_{i:02d}.mp4"
+                encode([str(src)], s, d, out)
+                clip_paths.append(out)
+                jlog(job, f"Clip {i}/{total} saved: {out.name} ({out.stat().st_size / 1e6:.1f} MB)")
+        else:
+            # Fast path: stream only the requested ranges straight from YouTube into ffmpeg.
+            # If YouTube throttles/blocks that, download the video once and cut locally.
+            fmts = info.get("requested_formats") or [info]
+            urls = [f["url"] for f in fmts if f.get("url")]
+            hdrs = fmts[0].get("http_headers") or info.get("http_headers") or {}
+            header_str = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+            src: Optional[Path] = None
+            for i, (s, d) in enumerate(segments, 1):
+                job["status"] = "processing"
+                job["progress"] = f"Downloading + encoding clip {i} of {total}..."
+                tick()
+                out = out_dir / f"{base}_{i:02d}.mp4"
+                jlog(job, f"Clip {i}/{total}: {s:.0f}s -> {s + d:.0f}s ({d:.0f}s)")
+                if src is None and urls:
+                    try:
+                        encode(urls, s, d, out, header_str, timeout=int(max(30, d * 3)))
+                    except (RuntimeError, subprocess.TimeoutExpired) as e:
+                        out.unlink(missing_ok=True)
+                        jlog(job, "Direct streaming is slow/blocked - downloading the video once instead")
+                        log.info("direct stream failed: %s", str(e)[:200])
+                        src = download_full(job, url, browser, work)
+                if src is None and not urls:
+                    src = download_full(job, url, browser, work)
+                if src is not None:
+                    job["progress"] = f"Encoding clip {i} of {total}..."
+                    encode([str(src)], s, d, out)
+                clip_paths.append(out)
+                jlog(job, f"  saved {out.name} ({out.stat().st_size / 1e6:.1f} MB)")
+
+        jid = job["job_id"]
+        links = [f"/download/{jid}/{quote(p.name)}" for p in clip_paths]
+        if len(links) > 1:
+            links.insert(0, f"/download/{jid}/{quote(base + '_all_clips.zip')}")
+        job["clips"] = links
+        job["status"] = "done"
+        job["progress"] = f"Done! {total} clip(s) saved to {out_dir}"
+        jlog(job, "Job complete")
+    except Exception as exc:
+        job["status"] = "failed"
+        job["error"] = str(exc)
+        job["error_detail"] = traceback.format_exc()
+        job["progress"] = f"Error: {exc}"
+        jlog(job, f"FAILED: {exc}")
+        log.exception("Job %s failed", job["job_id"])
+    finally:
+        tick()
+        shutil.rmtree(work, ignore_errors=True)
+        save_history()
 
 
-@app.delete("/api/cleanup")
-async def cleanup_all_jobs():
-    """Delete ALL jobs — wipes every job folder from disk and clears memory."""
-    count = len(jobs)
-    disk_count = 0
-    for entry in DOWNLOADS_DIR.iterdir():
-        if entry.is_dir():
-            shutil.rmtree(entry, ignore_errors=True)
-            disk_count += 1
-    jobs.clear()
-    _job_start.clear()
-    log.info("Bulk cleanup: removed %d in-memory job(s), %d folder(s) from disk", count, disk_count)
-    return {"detail": "all jobs deleted", "jobs_removed": count, "folders_removed": disk_count}
+def worker() -> None:
+    """One job at a time keeps CPU/GPU/network load low."""
+    while True:
+        job_id, req = work_queue.get()
+        job = jobs.get(job_id)
+        if job:
+            process(job, req)
+        work_queue.task_done()
 
 
-# Entrypoint
+# ---------------------------------------------------------------- HTTP
+
+
+def detect_browsers() -> list[str]:
+    if os.name != "nt":
+        return [b for b in ("chrome", "firefox", "brave", "chromium", "edge", "safari")
+                if shutil.which(b)]
+    checks = {
+        "chrome": r"Google\Chrome\Application\chrome.exe",
+        "edge": r"Microsoft\Edge\Application\msedge.exe",
+        "firefox": r"Mozilla Firefox\firefox.exe",
+        "brave": r"BraveSoftware\Brave-Browser\Application\brave.exe",
+        "opera": r"Opera\opera.exe",
+        "vivaldi": r"Vivaldi\Application\vivaldi.exe",
+    }
+    roots = [os.environ.get(k, "") for k in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")]
+    return [b for b, rel in checks.items() if any(r and Path(r, rel).exists() for r in roots)]
+
+
+BROWSERS = detect_browsers()
+
+
+def job_file(job_id: str, name: str) -> Optional[Path]:
+    job = jobs.get(job_id)
+    if not job or not job.get("output_dir"):
+        return None
+    p = Path(job["output_dir"]) / Path(name).name
+    return p if p.is_file() else None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Clipify"
+
+    def log_message(self, fmt, *args):  # keep the console quiet (polling is noisy)
+        pass
+
+    # -- responses
+    def send_json(self, data, status: int = 200) -> None:
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def error(self, status: int, msg: str) -> None:
+        self.send_json({"detail": msg}, status)
+
+    def send_file(self, path: Path, ctype: str, download_name: Optional[str] = None) -> None:
+        size = path.stat().st_size
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(size))
+        if download_name:
+            self.send_header("Content-Disposition",
+                             f"attachment; filename*=UTF-8''{quote(download_name)}")
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1024 * 256)
+
+    # -- routing
+    def do_GET(self):
+        path = urlparse(self.path).path
+        try:
+            if path in ("/", "/index.html"):
+                return self.send_file(STATIC_DIR / "index.html", "text/html; charset=utf-8")
+            if path == "/api/health":
+                return self.health()
+            if path == "/api/auth/browsers":
+                return self.send_json({"browsers": BROWSERS})
+            if path == "/api/jobs":
+                with jobs_lock:
+                    return self.send_json(list(reversed(jobs.values())))
+            m = re.fullmatch(r"/api/status/([\w-]+)", path)
+            if m:
+                job = jobs.get(m.group(1))
+                return self.send_json(job) if job else self.error(404, "Job not found")
+            m = re.fullmatch(r"/download/([\w-]+)/([^/]+)", path)
+            if m:
+                return self.download(m.group(1), unquote(m.group(2)))
+            m = re.fullmatch(r"/static/([\w.-]+)", path)
+            if m and (STATIC_DIR / m.group(1)).is_file():
+                return self.send_file(STATIC_DIR / m.group(1), "application/octet-stream")
+            self.error(404, "Not found")
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/clip":
+            return self.create_clip()
+        m = re.fullmatch(r"/api/open/([\w-]+)", path)
+        if m:
+            job = jobs.get(m.group(1))
+            target = Path(job["output_dir"]) if job and job.get("output_dir") else OUTPUT_DIR
+            if not target.is_dir():
+                target = OUTPUT_DIR
+            open_folder(target)
+            return self.send_json({"opened": str(target)})
+        if path == "/api/open":
+            open_folder(OUTPUT_DIR)
+            return self.send_json({"opened": str(OUTPUT_DIR)})
+        self.error(404, "Not found")
+
+    def do_DELETE(self):
+        # Removes jobs from the history list only - saved videos stay on disk.
+        path = urlparse(self.path).path
+        if path == "/api/cleanup":
+            with jobs_lock:
+                done = [k for k, j in jobs.items() if j["status"] in ("done", "failed")]
+                for k in done:
+                    jobs.pop(k)
+            save_history()
+            return self.send_json({"detail": "history cleared", "folders_removed": len(done)})
+        m = re.fullmatch(r"/api/job/([\w-]+)", path)
+        if m:
+            with jobs_lock:
+                jobs.pop(m.group(1), None)
+            save_history()
+            return self.send_json({"detail": "removed"})
+        self.error(404, "Not found")
+
+    # -- handlers
+    def health(self):
+        if not _versions:
+            _versions["yt-dlp"] = _tool_version(YT_DLP, "--version") if YT_DLP else None
+            _versions["ffmpeg"] = _tool_version([FFMPEG], "-version") if FFMPEG else None
+            _versions["ffprobe"] = _tool_version([FFPROBE], "-version") if FFPROBE else None
+        tools = {
+            "yt-dlp": {"found": bool(YT_DLP), "version": _versions.get("yt-dlp")},
+            "ffmpeg": {"found": bool(FFMPEG), "version": _versions.get("ffmpeg")},
+            "ffprobe": {"found": bool(FFPROBE), "version": _versions.get("ffprobe")},
+        }
+        self.send_json({
+            "status": "ok" if YT_DLP and FFMPEG else "degraded",
+            "tools": tools, "nvenc": nvenc_available(), "browsers": BROWSERS,
+            "output_dir": str(OUTPUT_DIR),
+        })
+
+    def create_clip(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            return self.error(400, "Invalid JSON body")
+
+        url = str(req.get("url") or "").strip()
+        if not YT_URL_RE.match(url):
+            return self.error(422, "Not a valid YouTube URL")
+        if not YT_DLP:
+            return self.error(503, "yt-dlp is not installed. Install it with: pip install yt-dlp")
+        if not FFMPEG:
+            return self.error(503, "ffmpeg is not installed or not on PATH (https://ffmpeg.org)")
+
+        mode = req.get("mode")
+        if mode == "manual":
+            clips = req.get("clips") or []
+            if not clips:
+                return self.error(400, "Add at least one clip")
+            try:
+                for c in clips:
+                    if ts_to_seconds(c["start"]) >= ts_to_seconds(c["end"]):
+                        return self.error(400, f"Start ({c['start']}) must be before end ({c['end']})")
+            except (ValueError, KeyError, TypeError) as e:
+                return self.error(400, str(e))
+        elif mode == "auto":
+            try:
+                n = int(req.get("num_clips") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if not 1 <= n <= 20:
+                return self.error(400, "Number of clips must be between 1 and 20")
+            req["num_clips"] = n
+        else:
+            return self.error(400, "mode must be 'manual' or 'auto'")
+
+        browser = req.get("browser")
+        if browser and browser not in BROWSERS:
+            return self.error(400, f"Unknown browser '{browser}'")
+
+        req["url"] = url
+        job = new_job(url)
+        with jobs_lock:
+            jobs[job["job_id"]] = job
+        if work_queue.qsize() or any(j["status"] in ("downloading", "processing") for j in jobs.values()):
+            job["progress"] = "Waiting for the current job to finish..."
+        work_queue.put((job["job_id"], req))
+        log.info("Queued job %s [%s]", job["job_id"], mode)
+        self.send_json(job)
+
+    def download(self, job_id: str, name: str):
+        if name.endswith(".zip"):
+            job = jobs.get(job_id)
+            if not job or job["status"] != "done":
+                return self.error(404, "File not found")
+            files = [job_file(job_id, unquote(c.rsplit("/", 1)[-1])) for c in job["clips"]
+                     if c.endswith(".mp4")]
+            files = [f for f in files if f]
+            if not files:
+                return self.error(404, "Clips were moved or deleted")
+            # Build on demand (no compression - mp4 is already compressed), then discard.
+            fd, tmp = tempfile.mkstemp(suffix=".zip", dir=WORK_DIR)
+            os.close(fd)
+            try:
+                with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+                    for f in files:
+                        zf.write(f, f.name)
+                return self.send_file(Path(tmp), "application/zip", Path(name).name)
+            finally:
+                os.unlink(tmp)
+        f = job_file(job_id, name)
+        if not f:
+            return self.error(404, "File not found (moved or deleted?)")
+        self.send_file(f, "video/mp4", f.name)
+
+
+def open_folder(path: Path) -> None:
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception as e:
+        log.warning("Could not open folder: %s", e)
+
+
+def main() -> None:
+    load_history()
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=nvenc_available, daemon=True).start()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.daemon_threads = True
+    log.info("Clips are saved to: %s", OUTPUT_DIR)
+    log.info("Clipify running at http://%s:%d  (Ctrl+C to stop)", HOST, PORT)
+    if "--open" in sys.argv:
+        import webbrowser
+        threading.Timer(1.0, webbrowser.open, [f"http://{HOST}:{PORT}"]).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log.info("Stopping...")
+    finally:
+        server.server_close()
+
+
 if __name__ == "__main__":
-    import uvicorn
-
-    # Tool availability summary
-    missing = [name for name, path in _TOOLS.items() if not path]
-    if missing:
-        log.warning("⚠ Missing tools: %s — some features will fail", ", ".join(missing))
-    else:
-        log.info("✓ All tools found (yt-dlp, ffmpeg, ffprobe)")
-
-    _check_nvenc()  # warm up NVENC detection
-    log.info("Starting Clipify on http://127.0.0.1:8000")
-    uvicorn.run("app:app", host="127.0.0.1", port=8000, reload=True)
+    main()

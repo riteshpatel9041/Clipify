@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Clipify — YouTube to Vertical Clips</title>
   <meta name="description" content="Clipify converts YouTube videos into perfectly cropped 9:16 vertical clips for TikTok, Reels, and Shorts. Powered by AI scene detection and NVIDIA hardware encoding." />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
   <style>
     /* Reset & Tokens */
     *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
@@ -33,7 +30,7 @@
       --radius:      12px;
       --radius-lg:   20px;
       --radius-sm:   8px;
-      --font:        'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font:        'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
       --transition:  .25s cubic-bezier(.4,0,.2,1);
       --shadow-card: 0 4px 40px rgba(0,0,0,.4), 0 0 0 1px var(--border);
     }
@@ -943,11 +940,11 @@
     <div class="logo-icon" aria-hidden="true">✂</div>
     <h1>Clipify</h1>
   </header>
-  <p class="tagline">YouTube → Vertical Clips, GPU-Accelerated</p>
+  <p class="tagline">YouTube → Vertical Clips, saved right on your PC</p>
 
   <div class="features" role="list">
     <div class="feature" role="listitem"><span class="feature-dot"></span> NVENC Encoding</div>
-    <div class="feature" role="listitem"><span class="feature-dot"></span> Random Clips</div>
+    <div class="feature" role="listitem"><span class="feature-dot"></span> Saved Locally</div>
     <div class="feature" role="listitem"><span class="feature-dot"></span> 9:16 Auto-Crop</div>
   </div>
 
@@ -1073,7 +1070,8 @@
       <div class="history-section" id="history-section" aria-label="Previous jobs">
         <div class="history-title">
           <span>📋</span> Recent Jobs
-          <button class="btn-clear-all" id="btn-clear-all" title="Delete all jobs and free disk space" aria-label="Clear all jobs">✕ Clear All</button>
+          <button class="btn-clear-all" id="btn-open-root" title="Open the folder where clips are saved" aria-label="Open output folder" style="margin-left:auto">📂 Open Folder</button>
+          <button class="btn-clear-all" id="btn-clear-all" title="Clear the history list (saved videos stay on your PC)" aria-label="Clear history" style="margin-left:6px">✕ Clear</button>
         </div>
         <div class="history-list" id="history-list"></div>
       </div>
@@ -1082,7 +1080,7 @@
   </main>
 
   <footer>
-    Built with 💚 by <span>Clipify</span> — Powered by FFmpeg NVENC &amp; yt-dlp
+    Runs 100% locally · <span id="output-dir-note">Clipify</span>
   </footer>
 
   <!-- ════════════ SCRIPT ════════════ -->
@@ -1161,6 +1159,11 @@
           }
         }
 
+        if (data.output_dir) {
+          const note = $('output-dir-note');
+          note.textContent = 'Clips saved to ' + data.output_dir;
+        }
+
         // Update NVENC feature indicator
         if (data.nvenc === false) {
           const nvencFeature = document.querySelector('.feature:first-child');
@@ -1215,14 +1218,22 @@
       }
     });
 
+    function openFolder(jobId) {
+      fetch(jobId ? `/api/open/${jobId}` : '/api/open', { method: 'POST' })
+        .then(r => r.json())
+        .then(d => showToast('Opened ' + d.opened, 'info'))
+        .catch(() => showToast('Could not open folder', 'error'));
+    }
+    $('btn-open-root').addEventListener('click', () => openFolder(null));
+
     // ══════════════════ CLEAR ALL JOBS ══════════════════
     if (btnClearAll) {
       btnClearAll.addEventListener('click', async () => {
-        if (!confirm('Delete all jobs and free disk space?')) return;
+        if (!confirm('Clear the job history? Your saved videos stay on your PC.')) return;
         try {
           const res = await fetch('/api/cleanup', { method: 'DELETE' });
           const data = await res.json();
-          showToast(`Cleared ${data.folders_removed || 0} job(s) from disk`, 'info');
+          showToast(`Cleared ${data.folders_removed || 0} job(s) from history`, 'info');
           historySection.classList.remove('visible');
           historyList.innerHTML = '';
           // Also hide current status panel if no active job
@@ -1632,7 +1643,7 @@
 
       if (data.status === 'done') {
         statusDot.classList.add('done');
-        renderDownloads(data.clips);
+        renderDownloads(data.clips, data);
       }
     }
 
@@ -1647,8 +1658,26 @@
       }[s] || s;
     }
 
-    function renderDownloads(clips) {
+    function renderDownloads(clips, job) {
       downloads.innerHTML = '';
+      if (job && job.output_dir) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dl-link';
+        btn.style.cssText = 'width:100%;cursor:pointer;font:inherit;text-align:left;';
+        const label = document.createElement('span');
+        label.textContent = 'Saved on your PC: ' + job.output_dir;
+        label.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        btn.innerHTML = '<span class="dl-icon">📂</span>';
+        btn.appendChild(label);
+        const badge = document.createElement('span');
+        badge.className = 'dl-badge';
+        badge.textContent = 'OPEN';
+        btn.appendChild(badge);
+        btn.title = job.output_dir;
+        btn.onclick = () => openFolder(job.job_id);
+        downloads.appendChild(btn);
+      }
       clips.forEach((url, idx) => {
         const name  = decodeURIComponent(url.split('/').pop());
         const isZip = name.endsWith('.zip');
@@ -1780,7 +1809,7 @@
               downloads.innerHTML = '';
               statusPanel.classList.remove('hidden');
               updateStatus(job);
-              renderDownloads(job.clips);
+              renderDownloads(job.clips, job);
             });
           }
           // Delete handler
@@ -1789,7 +1818,7 @@
             const jid = e.currentTarget.dataset.job;
             await fetch(`/api/job/${jid}`, { method: 'DELETE' });
             refreshHistory();
-            showToast('Job deleted', 'info');
+            showToast('Removed from history (video files kept)', 'info');
           });
           historyList.appendChild(item);
         }

@@ -1,186 +1,60 @@
 # Clipify
 
-Local YouTube to Vertical Clip Engine.
-Download YouTube videos and crop them to 9:16 vertical format for TikTok, Reels, and Shorts.
-GPU-accelerated via NVIDIA NVENC, with automatic CPU fallback.
+Turn YouTube videos into 9:16 vertical clips for TikTok, Reels and Shorts. Everything runs on your own PC, and the clips are saved straight to a folder on your disk.
 
----
-
-## Features
-
-- **Manual mode** — define exact start/end timestamps for each clip
-- **Auto mode** — split the video into N equal-length clips automatically
-- **9:16 center-crop** — perfect for TikTok, Instagram Reels, YouTube Shorts
-- **NVENC GPU encoding** — blazing-fast encoding on NVIDIA GPUs, falls back to libx264 on CPU
-- **Browser cookie auth** — bypass YouTube bot-detection by using cookies from your installed browser
-- **Live progress** — real-time status updates with an activity log
-- **ZIP packaging** — multi-clip jobs are bundled into a single download
-- **Job history** — quick access to previous jobs with one-click re-download
-
----
+- **Lightweight**: the only Python package is `yt-dlp`. The web server is Python's built-in `http.server`, so there's no FastAPI, uvicorn or pydantic.
+- **Saved locally**: clips go to `Videos\Clipify\<video title>_<date>\` and stay there. You can also download them from the browser, with an on-demand ZIP for multiple clips.
+- **Manual mode** fetches only the time ranges you ask for. It streams them straight into FFmpeg and cuts, crops and encodes them in one pass.
+- **Auto mode** downloads the video once, capped at 1080p, and splits it into N equal clips.
+- **NVENC GPU encoding** on NVIDIA cards, with automatic fallback to CPU (libx264 `veryfast`).
+- Jobs run one at a time to keep CPU, GPU and network load low. History survives restarts.
 
 ## Requirements
 
-| Dependency | Install |
+| Tool | Install |
 |---|---|
 | Python 3.10+ | [python.org](https://www.python.org/downloads/) |
-| `yt-dlp` | `pip install yt-dlp` |
-| `ffmpeg` + `ffprobe` | [ffmpeg.org/download](https://ffmpeg.org/download.html) — add to PATH |
-| Node.js (optional) | Used by yt-dlp's JS runtime for some videos |
+| yt-dlp | `pip install -U yt-dlp` (the launchers do this for you) |
+| FFmpeg + ffprobe | `winget install Gyan.FFmpeg`, or extract to `C:\ffmpeg\bin` |
+| Node.js (recommended) | Used by yt-dlp to solve YouTube's JS challenges |
 
----
+## Run
 
-## Quick Start
+Double-click `run.bat`, or run `.\run.ps1`, or:
 
-### 1. Clone / download
-```bash
-git clone https://github.com/yourname/clipify.git
-cd clipify
-```
-
-### 2. Install Python dependencies
-```bash
-pip install -r requirements.txt
-```
-
-### 3. Install FFmpeg (Windows)
-
-1. Download a Windows build from [https://ffmpeg.org/download.html](https://ffmpeg.org/download.html)  
-   (recommended: [gyan.dev builds](https://www.gyan.dev/ffmpeg/builds/))
-2. Extract to `C:\ffmpeg\`
-3. Add `C:\ffmpeg\bin` to your **System PATH**
-
-Verify with:
 ```powershell
-ffmpeg -version
-ffprobe -version
+python app.py --open
 ```
 
-### 4. Install yt-dlp
-```bash
-pip install yt-dlp
-```
+The app is at <http://127.0.0.1:8000>. Press Ctrl+C in the window to stop it.
 
-Verify with:
-```bash
-yt-dlp --version
-```
+## Settings (environment variables, all optional)
 
-### 5. Run Clipify
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLIPIFY_OUTPUT_DIR` | `%USERPROFILE%\Videos\Clipify` | Where clips are saved |
+| `CLIPIFY_MAX_HEIGHT` | `1080` | Max source resolution to download |
+| `CLIPIFY_PORT` | `8000` | Port |
+| `CLIPIFY_HOST` | `127.0.0.1` | Bind address (keep it local) |
 
-**Windows (one-click):**
-```
-run.bat
-```
-or
+Example:
+
 ```powershell
-.\run.ps1
+$env:CLIPIFY_OUTPUT_DIR = "D:\MyClips"; python app.py --open
 ```
 
-**Manual:**
-```bash
-python app.py
-```
+## YouTube "confirm you're not a bot"
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
+Pick your browser in the **YouTube Authentication** dropdown, with that browser fully closed. If that doesn't work, export your YouTube cookies to `cookies.txt` in this folder. It is used automatically and is git-ignored. Never share it, because it contains your login.
 
----
-
-## Usage
-
-### Manual Mode
-1. Paste a YouTube URL
-2. Select **Manual** mode
-3. Enter start/end times for each clip (HH:MM:SS)
-4. Click **Generate Clips**
-
-### Auto Mode
-1. Paste a YouTube URL
-2. Select **Auto-Clip** mode
-3. Set the number of clips (1–20)
-4. Click **Generate Clips**
-
-The video is split into equal segments, each cropped to 9:16.
-
----
-
-## YouTube Authentication (Bot Detection Fix)
-
-YouTube may block downloads with a "Sign in to confirm you're not a bot" error. To fix this:
-
-1. Make sure your browser (Chrome, Edge, Firefox, etc.) is **closed completely**
-2. In the Clipify UI, find the **YouTube Authentication** section
-3. Select your browser from the dropdown
-4. Clipify will use your browser's YouTube cookies
-
-> **Note:** Close the browser before generating clips — the cookie database is locked while it's open.
-
----
-
-## Project Structure
+## Files
 
 ```
-clipify/
-├── app.py              # FastAPI backend (main entry point)
-├── requirements.txt    # Python dependencies
-├── run.bat             # Windows one-click launcher
-├── run.ps1             # PowerShell launcher
-├── static/
-│   └── index.html      # Single-page frontend
-└── downloads/          # Processed clips stored here (auto-cleaned after 48h)
+app.py            backend (stdlib HTTP server + yt-dlp + ffmpeg)
+static/index.html web UI
+run.bat / run.ps1 launchers
+history.json      job history (auto-created, git-ignored)
+work/             temp files, wiped on every start
 ```
 
----
-
-## Configuration
-
-All configuration is at the top of `app.py`:
-
-| Variable | Default | Description |
-|---|---|---|
-| `DOWNLOADS_DIR` | `./downloads` | Where clips are stored |
-| `host` | `127.0.0.1` | Server bind address |
-| `port` | `8000` | Server port |
-
----
-
-## Troubleshooting
-
-### `yt-dlp not found`
-Make sure yt-dlp is installed: `pip install yt-dlp`  
-On some systems it installs to the user scripts dir — restart your terminal after installing.
-
-### `ffmpeg not found`
-Download ffmpeg and add its `bin/` folder to your system PATH.
-
-### `HTTP Error 429 / Too Many Requests`
-YouTube is rate-limiting your IP. Wait a few minutes and try again.  
-Using browser cookies (see Authentication section) can also help.
-
-### `Could not copy cookie database`
-Close your browser completely before generating clips. The cookie database is locked while the browser is open.
-
-### NVENC not available / slow encoding
-If you don't have an NVIDIA GPU, the app automatically falls back to CPU encoding (libx264). This is slower but produces identical quality.
-
----
-
-## API Reference
-
-| Method | Endpoint | Description |
-|---|---|---|
-| `GET` | `/` | Web UI |
-| `GET` | `/api/health` | Tool status and versions |
-| `GET` | `/api/auth/browsers` | Detected browsers for cookie auth |
-| `POST` | `/api/clip` | Start a clip job |
-| `GET` | `/api/status/{job_id}` | Poll job status |
-| `GET` | `/api/jobs` | List all jobs |
-| `DELETE` | `/api/job/{job_id}` | Delete a specific job |
-| `DELETE` | `/api/cleanup` | Delete all jobs and free disk space |
-| `GET` | `/download/{job_id}/{filename}` | Download a clip or ZIP |
-
----
-
-## License
-
-MIT — do whatever you want with it.
+"Remove" and "Clear" in the UI only clear the history list. Your saved videos are never deleted. Use **Open Folder** to find them.

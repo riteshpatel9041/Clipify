@@ -1,62 +1,20 @@
-#Requires -Version 5.1
-<#
-.SYNOPSIS
-    Clipify launcher script for PowerShell.
-.DESCRIPTION
-    Checks for Python, activates a virtual environment if present,
-    installs Python dependencies if needed, then starts the Clipify server
-    and opens the browser automatically.
-#>
+# Clipify launcher (PowerShell)
+Set-Location -Path $PSScriptRoot
+$Host.UI.RawUI.WindowTitle = "Clipify"
 
-$Host.UI.RawUI.WindowTitle = "Clipify — YouTube to Vertical Clips"
-
-Write-Host ""
-Write-Host "  ==========================================" -ForegroundColor Green
-Write-Host "   Clipify - YouTube to Vertical Clips" -ForegroundColor Green
-Write-Host "  ==========================================" -ForegroundColor Green
-Write-Host ""
-
-# Check Python
-try {
-    $pyVersion = python --version 2>&1
-    Write-Host "  [INFO] Using $pyVersion" -ForegroundColor Cyan
-} catch {
-    Write-Host "  [ERROR] Python not found on PATH." -ForegroundColor Red
-    Write-Host "  Please install Python 3.10+ from https://python.org" -ForegroundColor Yellow
-    Read-Host "  Press Enter to exit"
-    exit 1
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    Write-Host "[ERROR] Python not found. Install Python 3.10+ from https://python.org" -ForegroundColor Red
+    Read-Host "Press Enter to exit"; exit 1
 }
 
-# Activate virtual environment if present
-if (Test-Path ".venv\Scripts\Activate.ps1") {
-    Write-Host "  [INFO] Activating .venv virtual environment..." -ForegroundColor Cyan
-    & ".venv\Scripts\Activate.ps1"
-} elseif (Test-Path "venv\Scripts\Activate.ps1") {
-    Write-Host "  [INFO] Activating venv virtual environment..." -ForegroundColor Cyan
-    & "venv\Scripts\Activate.ps1"
+if (Test-Path ".venv\Scripts\Activate.ps1") { & ".venv\Scripts\Activate.ps1" }
+
+# YouTube changes often; an outdated yt-dlp is the #1 cause of "HTTP 403" errors.
+Write-Host "[INFO] Checking for yt-dlp updates..." -ForegroundColor Cyan
+python -m pip install -U -q --disable-pip-version-check yt-dlp
+
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\ffmpeg\bin\ffmpeg.exe")) {
+    Write-Host "[WARN] ffmpeg not found. Install it with: winget install Gyan.FFmpeg" -ForegroundColor Yellow
 }
 
-# Check / install dependencies
-python -c "import fastapi, uvicorn, pydantic" 2>$null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "  [INFO] Installing Python dependencies..." -ForegroundColor Cyan
-    pip install -r requirements.txt
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  [ERROR] Failed to install dependencies." -ForegroundColor Red
-        Read-Host "  Press Enter to exit"
-        exit 1
-    }
-}
-
-Write-Host "  [INFO] Starting Clipify on http://127.0.0.1:8000" -ForegroundColor Green
-Write-Host "  [INFO] Press Ctrl+C to stop the server." -ForegroundColor Yellow
-Write-Host ""
-
-# Open browser after short delay (background job)
-Start-Job -ScriptBlock {
-    Start-Sleep -Seconds 2
-    Start-Process "http://127.0.0.1:8000"
-} | Out-Null
-
-# Start the server
-python app.py
+python app.py --open

@@ -32,3 +32,9 @@ venv.bak/
 downloads/
 *.mp4
 *.zip
+
+# Local data - never commit (cookies.txt holds your YouTube login)
+cookies.txt
+history.json
+history.tmp
+work/
