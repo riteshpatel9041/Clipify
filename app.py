@@ -305,6 +305,49 @@ def encoder_args(nvenc: bool) -> list[str]:
     return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"]
 
 
+_ranged: Optional[bool] = None
+
+
+def ranged_reads() -> bool:
+    """Whether this ffmpeg can request web streams in small ranges (FFmpeg 8+)."""
+    global _ranged
+    if _ranged is None:
+        try:
+            r = subprocess.run([FFMPEG, "-hide_banner", "-h", "protocol=http"], capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=15,
+                               creationflags=NO_WINDOW)
+            _ranged = "-initial_request_size" in r.stdout
+        except Exception:
+            _ranged = False
+        if not _ranged:
+            log.warning("FFmpeg 8+ is needed for fast clip streaming - HD videos may be downloaded in full")
+    return _ranged
+
+
+def stream_args() -> list[str]:
+    """ffmpeg options for reading a YouTube stream URL. YouTube throttles open-ended requests
+    to a crawl, so ask for 4 MB ranges (like yt-dlp does) and retry occasional refusals."""
+    args = ["-rw_timeout", "15000000"]  # give up after 15 s without data
+    if ranged_reads():
+        args += ["-request_size", str(4 << 20), "-initial_request_size", str(1 << 20), "-seekable", "1"]
+    return args + ["-reconnect", "1", "-reconnect_on_http_error", "403,429,5xx",
+                   "-reconnect_delay_max", "8"]
+
+
+def check_length(path: Path, expected: float) -> None:
+    """ffmpeg can exit successfully after a web stream ends early; treat that as a failure."""
+    if not FFPROBE:
+        return
+    r = run([FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration",
+             "-of", "csv=p=0", str(path)], timeout=30)
+    try:
+        got = float(r.stdout.strip().strip(","))
+    except ValueError:
+        raise RuntimeError("streamed clip has no readable video")
+    if got < min(expected * 0.9, expected - 0.5):
+        raise RuntimeError(f"stream ended early ({got:.1f}s of {expected:.1f}s)")
+
+
 def encode(inputs: list[str], start: Optional[float], dur: Optional[float], out: Path,
            headers: Optional[str] = None, timeout: int = 1800) -> None:
     """Cut + 9:16 crop + encode in one ffmpeg pass. Falls back to CPU if NVENC fails."""
@@ -314,8 +357,7 @@ def encode(inputs: list[str], start: Optional[float], dur: Optional[float], out:
     cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
     for src in inputs:
         if src.startswith("http"):
-            # Fail fast (15 s without data) instead of hanging on a throttled stream
-            cmd += ["-rw_timeout", "15000000"]
+            cmd += stream_args()
             if headers:
                 cmd += ["-headers", headers]
         if start:
@@ -450,7 +492,9 @@ def process(job: dict, req: dict) -> None:
                 jlog(job, f"Clip {i}/{total}: {s:.0f}s -> {s + d:.0f}s ({d:.0f}s)")
                 if src is None and urls:
                     try:
-                        encode(urls, s, d, out, header_str, timeout=int(max(30, d * 3)))
+                        limit = max(60, d * 4) if ranged_reads() else max(30, d * 3)
+                        encode(urls, s, d, out, header_str, timeout=int(limit))
+                        check_length(out, d)
                     except (RuntimeError, subprocess.TimeoutExpired) as e:
                         out.unlink(missing_ok=True)
                         jlog(job, "Direct streaming is slow/blocked - downloading the video once instead")

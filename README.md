@@ -15,7 +15,7 @@ Turn YouTube videos into 9:16 vertical clips for TikTok, Reels and Shorts. Every
 |---|---|
 | Python 3.10+ | [python.org](https://www.python.org/downloads/) |
 | yt-dlp | `pip install -U yt-dlp` (the launchers do this for you) |
-| FFmpeg + ffprobe | `winget install Gyan.FFmpeg`, or extract to `C:\ffmpeg\bin` |
+| FFmpeg 8+ and ffprobe | `winget install Gyan.FFmpeg`, or extract to `C:\ffmpeg\bin`. Older versions work, but HD clips may need a full download first |
 | Node.js (recommended) | Used by yt-dlp to solve YouTube's JS challenges |
 
 ## Run
